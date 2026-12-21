@@ -1,0 +1,81 @@
+# Reusable test of the image (called by image.yml): build for linux/amd64 into the runner's Docker, scan it with trivy
+# (any HIGH or CRITICAL finding fails), check that it holds no shell and runs as 99:99, then run it the way the edge
+# HAProxy runs (read-only, no capabilities, no /dev/shm, no DNS, ports < 1024 through the namespace sysctl) and fail
+# unless it answers, the health check turns healthy, a reload (SIGUSR2) keeps it healthy and a soft stop ends it.
+# Nothing is pushed here.
+name: test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: haproxy-sec:test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release tag
+        id: release
+        run: ./release-tag.sh | tee -a "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Test build (linux/amd64)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          pull: true
+          load: true
+          tags: ${{ env.IMAGE }}
+          build-args: VERSION=${{ steps.release.outputs.tag }}
+      - name: trivy (HIGH, CRITICAL, fixed or not)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
+            image --exit-code 1 --severity HIGH,CRITICAL --scanners vuln,secret --no-progress "$IMAGE"
+      - name: User 99:99, no shell, haproxy -c, health check refuses other hosts
+        run: |
+          set -x
+          test "$(docker image inspect -f '{{.Config.User}}' "$IMAGE")" = 99:99
+          for tool in /bin/sh /bin/busybox /usr/bin/wget /sbin/apk; do
+            if docker run --rm --entrypoint "$tool" "$IMAGE" --help >/dev/null 2>&1; then
+              echo "$tool is in the image"; exit 1
+            fi
+          done
+          docker run --rm --entrypoint /usr/local/bin/healthcheck "$IMAGE" --version
+          rc=0; docker run --rm --entrypoint /usr/local/bin/healthcheck "$IMAGE" http://192.0.2.1:80/ || rc=$?
+          test "$rc" = 2
+          docker run --rm --network none -v "$PWD/test:/usr/local/etc/haproxy:ro" \
+            --entrypoint /usr/local/sbin/haproxy "$IMAGE" -c -f /usr/local/etc/haproxy/haproxy.cfg
+          docker run --rm --entrypoint /usr/local/sbin/haproxy "$IMAGE" -vv > vv.txt
+          head -n 40 vv.txt
+      - name: Runs hardened, answers, healthy, survives a reload, stops softly
+        working-directory: test
+        run: |
+          healthy() {
+            for _ in $(seq 1 30); do
+              s=$(docker inspect -f '{{.State.Health.Status}}' hx-haproxy-1)
+              [ "$s" = healthy ] && return 0
+              sleep 1
+            done
+            echo "health: $s"; return 1
+          }
+          docker compose up --detach --wait --wait-timeout 60
+          healthy
+          test "$(curl -fsS http://127.0.0.1:18080/)" = ok
+          docker compose kill -s USR2 haproxy
+          sleep 3
+          healthy
+          test "$(curl -fsS http://127.0.0.1:18080/)" = ok
+          docker compose stop haproxy
+          logs=$(docker compose logs --no-color haproxy 2>&1)
+          printf '%s\n' "$logs" | tail -n 20
+          [[ $logs == *'Loading success'* ]]
+          test "$(docker inspect -f '{{.State.ExitCode}}' hx-haproxy-1)" = 0
+          docker compose down

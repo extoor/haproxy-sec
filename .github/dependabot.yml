@@ -1,0 +1,17 @@
+# Base images of the Dockerfile (HAProxy: patch releases of its LTS branch only, a new branch is chosen by hand; Go of
+# the health check build stage) and the GitHub Actions. Non-major updates are merged by image.yml once the test passes.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    ignore:
+      - dependency-name: library/haproxy
+        update-types: [version-update:semver-major, version-update:semver-minor]
+      - dependency-name: haproxy
+        update-types: [version-update:semver-major, version-update:semver-minor]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

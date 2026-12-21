@@ -1,0 +1,130 @@
+# HAProxy image FROM scratch (Dockerfile, collect.sh, healthcheck/), linux/amd64 + linux/arm64, in GHCR:
+# ghcr.io/<owner>/<repo>
+#
+# Every run first calls test.yml (amd64 build, trivy gate on HIGH / CRITICAL, no shell, hardened runtime test).
+# - pull requests: test only. A Dependabot pull request that is not a major update is merged once the test is green,
+#   then this workflow is started on main (a merge made with the workflow token starts no workflow by itself).
+# - main (push or workflow_dispatch): publishes sha-… and latest, and the release tag <version>-sec[-r<n>] (image tag
+#   and git tag, release-tag.sh) when that git tag does not exist yet.
+# - weekly: rebuilds main (current Alpine libraries) as latest and weekly-<date>; the release tag is not moved.
+name: image
+
+on:
+  push:
+    branches: [main]
+    # build inputs only: a docs-only push builds nothing
+    paths: [Dockerfile, collect.sh, release.env, release-tag.sh, 'healthcheck/**', 'test/**',
+      .github/workflows/image.yml, .github/workflows/test.yml]
+  pull_request:
+  schedule:
+    - cron: '41 5 * * 1'   # Mondays 05:41 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+
+  automerge:
+    needs: test
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write        # merge the pull request
+      pull-requests: write
+      actions: write         # start this workflow on main
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+      - name: Major update — left for a person
+        if: steps.meta.outputs.update-type == 'version-update:semver-major'
+        run: echo "::notice title=major update::${{ steps.meta.outputs.dependency-names }} is a major update, merge it by hand after reading the release notes"
+      - name: Merge and publish
+        if: steps.meta.outputs.update-type != 'version-update:semver-major'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+        run: |
+          gh pr merge --squash --delete-branch "$PR_URL"
+          gh workflow run image.yml --repo "$REPO" --ref main
+
+  publish:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write        # push the release git tag
+      packages: write        # push to GHCR with the workflow's own token
+      id-token: write        # build provenance attestation
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0     # tags: is the release tag new?
+      - name: Version and release tag
+        id: release
+        run: |
+          set -euo pipefail
+          eval "$(./release-tag.sh)"
+          create=false
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null || create=true
+          weekly=''
+          [ "$GITHUB_EVENT_NAME" != schedule ] || weekly="weekly-$(date -u +%Y%m%d)"
+          echo "haproxy $version, release tag $tag, new: $create, weekly: ${weekly:-no}"
+          { echo "version=$version"; echo "tag=$tag"; echo "create=$create"; echo "weekly=$weekly"; } >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tags
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=${{ steps.release.outputs.tag }},enable=${{ steps.release.outputs.create == 'true' }}
+            type=raw,value=${{ steps.release.outputs.weekly }},enable=${{ steps.release.outputs.weekly != '' }}
+            type=sha
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=haproxy-sec
+            org.opencontainers.image.description=HAProxy ${{ steps.release.outputs.version }} (official Alpine build) in an image FROM scratch: no shell, non-root, no known HIGH / CRITICAL vulnerabilities
+            org.opencontainers.image.version=${{ steps.release.outputs.version }}
+            org.opencontainers.image.licenses=GPL-2.0-or-later AND MIT
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          pull: true
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: VERSION=${{ steps.release.outputs.tag }}
+          provenance: mode=max
+          sbom: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Release git tag
+        if: steps.release.outputs.create == 'true'
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"

@@ -1,0 +1,29 @@
+# Runtime test of the image (.github/workflows/test.yml), hardened like a public edge HAProxy. The
+# image is given by the IMAGE variable.
+name: hx
+
+services:
+  haproxy:
+    image: ${IMAGE:?set IMAGE}
+    user: "99:99"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ipc: none
+    dns: [127.0.0.1]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: 80
+    volumes:
+      - ./:/usr/local/etc/haproxy:ro
+    ports:
+      - "127.0.0.1:18080:80"
+    mem_limit: 128m
+    pids_limit: 64
+    healthcheck:
+      test: [CMD, /usr/local/bin/healthcheck, "http://127.0.0.1:8405/healthz"]
+      interval: 2s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+      start_interval: 1s
+    stop_grace_period: 15s
