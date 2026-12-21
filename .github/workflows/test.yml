@@ -34,6 +34,16 @@ jobs:
           load: true
           tags: ${{ env.IMAGE }}
           build-args: VERSION=${{ steps.release.outputs.tag }}
+      - name: trivy sees the Alpine release and the libraries (else a scan of this image proves nothing)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \
+            aquasec/trivy:0.74.0@sha256:62b1e65e8869bc4b4c6aa4fa2b21595256c7c2f6018a9d9ad61caf87187c1969 \
+            image --list-all-pkgs --scanners vuln --format json --no-progress "$IMAGE" > trivy.json
+          jq -r '.Metadata.OS.Family + " " + .Metadata.OS.Name' trivy.json
+          jq -r '[.Results[] | select(.Class == "os-pkgs") | .Packages[].Name] | join(" ")' trivy.json | tee pkgs.txt
+          test "$(jq -r '.Metadata.OS.Family' trivy.json)" = alpine
+          for p in musl libssl3 libcrypto3; do grep -qw "$p" pkgs.txt; done
+          if grep -qw busybox pkgs.txt; then echo "busybox recorded but not in the image"; exit 1; fi
       - name: trivy (HIGH, CRITICAL, fixed or not)
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro \

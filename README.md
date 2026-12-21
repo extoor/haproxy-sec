@@ -34,6 +34,9 @@ Alpine libraries). Only the LTS branch of the [Dockerfile](Dockerfile) is follow
 How it is built ([Dockerfile](Dockerfile), [collect.sh](collect.sh)): in the official image, `apk upgrade`, then
 `ldd` lists what `haproxy` is linked against; the binary, those libraries, the CA bundle and `passwd` / `group`
 entries are copied into an empty root, and `haproxy -vv` is run inside that root (chroot) before anything is kept.
+For scanners the root also gets `/etc/os-release` and the apk records of exactly the packages whose files were copied:
+trivy then checks the libraries against the Alpine advisories (an image without them looks like no OS and is not
+checked at all), and reports nothing for packages that are not there.
 
 ## Use
 
@@ -85,7 +88,7 @@ frontend local
 
 ## Checked on every build
 
-[`test.yml`](.github/workflows/test.yml): trivy (no HIGH / CRITICAL), user 99:99, no `/bin/sh`, `busybox`, `wget`,
+[`test.yml`](.github/workflows/test.yml): trivy sees Alpine and the libraries (`musl`, `libssl3`, `libcrypto3`, no `busybox`), no HIGH / CRITICAL, user 99:99, no `/bin/sh`, `busybox`, `wget`,
 `apk`; `haproxy -c` of a test config; the health check refuses a non-loopback host; then the image runs read-only, as
 99:99, without capabilities, `/dev/shm` and DNS, answers on port 80, turns healthy, stays healthy after a reload
 (`SIGUSR2`) and exits 0 after a soft stop. The health check has unit tests, `go vet` and `govulncheck`
